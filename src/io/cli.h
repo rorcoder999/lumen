@@ -25,6 +25,22 @@ void cli_init(void);
 /** @brief Drain the RX ring and edit/execute lines. Call from the main loop. */
 void cli_poll(void);
 
+/** @brief Redraw the prompt and any partially typed line, unconditionally. */
+void cli_reprompt(void);
+
+/**
+ * @brief Bracket output that did not come from the command being typed.
+ *
+ * A mode banner can be triggered two ways: by the `mode` command, where
+ * cli_poll() is about to print the prompt itself, or by a button press at an
+ * arbitrary moment, where the user's half-typed line needs breaking and
+ * restoring. These two calls do the right thing in both cases — begin breaks
+ * the line, end restores the prompt, and both are no-ops while a command is
+ * executing. Without them you get a duplicated prompt and a redrawn stale line.
+ */
+void cli_notify_begin(void);
+void cli_notify_end(void);
+
 /**
  * @brief Add a group of commands to the table.
  * @param cmds  Must have static lifetime — the table is stored by pointer.

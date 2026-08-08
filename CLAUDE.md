@@ -309,3 +309,83 @@ appears on the bench.
   tables instead of editing `cli.c`. `LUMEN_CLI_MAX_CMD_GROUPS` is 8 — raise it
   when the mode modules start registering.
 - `ver` has no git hash yet; Phase 11 injects it as a build flag.
+
+---
+
+### Phase 3 — scheduler, button gestures, mode registry
+
+**Result: pass on everything testable from the host.** RAM 5672 B, Flash 28036 B.
+Build clean. The one remaining item needs a human: the 50-physical-press gate.
+
+#### Tick ownership moved
+`SysTick_Handler()` now lives in **`core/sched.c`**, not `main.c`. It calls
+`HAL_IncTick()` (still mandatory — HAL timeout loops spin on `HAL_GetTick()`)
+then one optional callback installed with `sched_set_tick_isr()`. Only the button
+debounce uses that hook.
+
+Measured with cli 2 ms / btn 5 ms / led 10 ms / mode 10 ms:
+**max dispatch lateness 0–1 ms, and 62 % of main-loop iterations idle in `WFI`.**
+`tasks` prints this live — it is the quickest way to spot a task that has started
+hogging the loop, and Phase 4's gate (fade must not stutter under load) will use
+it.
+
+The dispatcher **resyncs rather than burst-catching-up** when a task falls more
+than a period behind. A catch-up burst would worsen an overload and would lie
+about `dt_ms`.
+
+#### Button: EXTI for wake, tick for timing
+EXTI13 is enabled on both edges but **deliberately does no decoding** — its ISR
+only counts edges (visible as `edges` in `btn`, bounce included) and exists to be
+a Phase 9 wake source. All debounce and gesture timing runs off the 1 ms tick,
+because timing a hold and a double-tap needs a clock, not an edge.
+
+Two behaviours that look like bugs but are intended:
+- **`BTN_LONG` fires the moment the hold passes 800 ms**, not on release. The
+  release is then suppressed so it cannot also read as a short press.
+- **`BTN_SHORT` is necessarily deferred by `LUMEN_BTN_DOUBLE_GAP_MS` (300 ms).**
+  Until that window closes, a short press is indistinguishable from the first
+  half of a double. This is inherent to supporting double-tap at all — do not
+  "fix" the 300 ms lag.
+
+#### `btn test` — debounce verified without touching the board
+The decode is a state machine taking `(raw_level, now_ms)`, so it can be driven
+from a synthetic 1 ms clock. `btn test` scripts six scenarios and **all six pass**:
+clean short, bouncy short (5 contact toggles in 10 ms), 8 ms glitch rejected,
+900 ms hold, double tap, two separate shorts. Re-run it after any timing change
+to `lumen_config.h` — it is far faster than pressing a button.
+
+#### Async printing: use the notify bracket
+Phase 3 hit and fixed a real defect worth remembering, because Phases 6, 7 and 9
+all print asynchronously. A mode banner printed from inside the `mode` command
+called `cli_reprompt()` while `s_len` still held the typed line, producing
+`lumen> mode 7lumen>` — a redrawn stale line plus a duplicated prompt. The line
+had also already been chopped up with NULs by `tokenize()`.
+
+Fixes now in place:
+- `cli.c` retires the input line (`s_len = 0`) **before** invoking the handler.
+- `cli_notify_begin()` / `cli_notify_end()` bracket any output that is not the
+  echo of the current command. Both are no-ops while a command is executing
+  (`cli_poll()` prints the prompt itself on return) and break/restore the line
+  when the trigger was asynchronous.
+- **Rule for later phases: never call `vcp_*` for unsolicited output without the
+  notify bracket.**
+
+#### Mode registry
+All ten slots from `PLAN.md` exist now as shared no-op stubs, named per the plan
+(`breathe ramp thermal blinkcode reaction pov lowpower dash spark scope`), each
+with help text naming the phase that implements it. Every later phase replaces
+its own rows and drops `STUB()` for them. A `_Static_assert` ties
+`LUMEN_MODE_COUNT` to the table length so they cannot drift.
+
+Mode changes call a **flash hook** (`modes_set_flash_hook`) rather than touching
+the LED, so `mode.c` stays free of PA5 — which is what makes the Phase 4 move to
+`viz/pa5.c` a small change.
+
+`cli_register()` groups in use: builtins, sched, button, modes = **4 of 8**.
+Phase 5 (adc), Phase 9 (lowpower) and Phase 10 (scope) will want three more.
+
+#### Debt carried into Phase 4
+- **PA5 is still owned by `main.c`** (`ld2_init/ld2_set/led_task`), which now runs
+  *two* behaviours on it: the clock-status heartbeat and the mode count-out.
+  Phase 4 adds PWM and DAC as claimants — that is the point at which
+  `src/viz/pa5.c` must take over, and `led_task` moves with it.

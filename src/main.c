@@ -1,42 +1,31 @@
 /**
- * LUMEN — Phase 2: VCP + CLI shell on top of the Phase 1 clock tree.
+ * LUMEN — Phase 3: scheduler, button gestures, mode registry.
  *
- * LD2 keeps reporting the clock tree by its rate, because it costs nothing and
- * stays true even if the terminal is not attached:
+ * main.c is now only wiring: bring up the hardware, register tasks, hand the
+ * core to sched_run(). Every behaviour lives in its own module.
  *
- *    1 Hz  — 80 MHz off MSI+PLL, LSE running, MSI PLL-mode engaged. All good.
- *    2 Hz  — 80 MHz is up but LSE never started, so no MSI autotrim.
- *   10 Hz  — clock configuration failed outright. The VCP still works: the HAL
- *            derives the baud divisor from the *actual* PCLK1, so the terminal
- *            can be used to diagnose the failure.
- *
- * Everything in the main loop is main context. The only ISRs are SysTick, the
- * USART2 RX byte grab, and the DMA TX chaining — none of them format or print.
+ * LD2 carries two jobs until Phase 4 introduces the PA5 arbiter:
+ *   - a heartbeat whose *rate* reports the clock tree (1 Hz good / 2 Hz no LSE
+ *     / 10 Hz clock failure), and
+ *   - a mode-change count-out of n+1 flashes.
  */
 
+#include "core/button.h"
 #include "core/clock.h"
 #include "core/faults.h"
+#include "core/sched.h"
+#include "io/ansi.h"
 #include "io/cli.h"
 #include "io/vcp.h"
 #include "lumen_config.h"
+#include "modes/mode.h"
 #include "stm32l4xx_hal.h"
 
 /* LD2 = PA5, active high. Phase 4 introduces src/viz/pa5.c as the sole owner of
- * this pin (it is also TIM2_CH1 and DAC1_OUT2); this direct GPIO use must move
- * there at that point. Until then there is exactly one claimant. */
+ * this pin (it is also TIM2_CH1 and DAC1_OUT2); everything in this file that
+ * touches PA5 must move there at that point. */
 #define LD2_PORT GPIOA
 #define LD2_PIN  GPIO_PIN_5
-
-/**
- * The only time base in the firmware. HAL's timeout loops (including the 5 s
- * LSE wait inside clock_init()) block forever without this, and the startup
- * file's weak default would silently trap.
- * Phase 3 moves tick ownership into core/sched.c.
- */
-void SysTick_Handler(void)
-{
-    HAL_IncTick();
-}
 
 static void ld2_init(void)
 {
@@ -51,7 +40,93 @@ static void ld2_init(void)
     HAL_GPIO_Init(LD2_PORT, &gpio);
 }
 
-/** Decide the blink rate that reports what the clock tree actually became. */
+static void ld2_set(bool on)
+{
+    HAL_GPIO_WritePin(LD2_PORT, LD2_PIN, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+/* ---- LD2 indicator task ------------------------------------------------- */
+
+static uint32_t s_hb_half_ms;    /* heartbeat half-period; set once at boot */
+static uint32_t s_phase_ms;
+static uint8_t  s_flash_left;
+static bool     s_flash_on;
+
+/** Mode-change hook: count out `flashes` blinks, then resume the heartbeat. */
+static void led_request_flashes(uint8_t flashes)
+{
+    s_flash_left = flashes;
+    s_flash_on   = false;
+    s_phase_ms   = 0U;
+    ld2_set(false);
+}
+
+static void led_task(uint32_t dt_ms)
+{
+    s_phase_ms += dt_ms;
+
+    if (s_flash_left != 0U) {
+        const uint32_t dur = s_flash_on ? LUMEN_LED_FLASH_ON_MS
+                                        : LUMEN_LED_FLASH_OFF_MS;
+        if (s_phase_ms >= dur) {
+            s_phase_ms = 0U;
+            if (s_flash_on) {
+                s_flash_on = false;
+                ld2_set(false);
+                s_flash_left--;      /* one full on/off pair = one flash */
+            } else {
+                s_flash_on = true;
+                ld2_set(true);
+            }
+        }
+        return;
+    }
+
+    if (s_phase_ms >= s_hb_half_ms) {
+        s_phase_ms = 0U;
+        HAL_GPIO_TogglePin(LD2_PORT, LD2_PIN);
+    }
+}
+
+/* ---- button policy ----------------------------------------------------- */
+
+static void btn_task(uint32_t dt_ms)
+{
+    (void)dt_ms;
+
+    btn_event_t ev;
+    while (button_get_event(&ev)) {
+        switch (ev) {
+        case BTN_SHORT:
+            modes_next();
+            break;
+        case BTN_LONG:
+            (void)modes_switch(0U);
+            break;
+        case BTN_DOUBLE:
+            /* No action assigned yet — surfaced so the gesture is visibly
+             * decoded, and reserved for a per-mode action later. */
+            cli_notify_begin();
+            vcp_puts(ANSI_CHROME "[btn] double" ANSI_RESET "\r\n");
+            cli_notify_end();
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/* ---- CLI polling task -------------------------------------------------- */
+
+static void cli_task(uint32_t dt_ms)
+{
+    (void)dt_ms;
+    cli_poll();
+}
+
+/* ---- clock status ------------------------------------------------------ */
+
+/** Decide the heartbeat rate that reports what the clock tree actually became. */
 static uint32_t blink_half_period_ms(void)
 {
     if (!clock_init()) {
@@ -60,8 +135,7 @@ static uint32_t blink_half_period_ms(void)
 
     const clock_info_t *ci = clock_info();
 
-    /* Trust the read-back, not the request. SystemCoreClock is what SysTick
-     * was actually re-based on, so check it too — that is the Phase 1 gate. */
+    /* Trust the read-back, not the request. */
     if (!ci->pll_on_sysclk ||
         ci->sysclk_hz != LUMEN_SYSCLK_HZ ||
         SystemCoreClock != LUMEN_SYSCLK_HZ ||
@@ -86,20 +160,31 @@ int main(void)
     /* Before clock_init(), so a clock failure still has a way to speak. */
     ld2_init();
 
-    const uint32_t half_ms = blink_half_period_ms();
+    s_hb_half_ms = blink_half_period_ms();
 
     vcp_init();     /* needs the final PCLK1 for the baud divisor */
-    cli_init();
+    cli_init();     /* banner only; the prompt comes last */
 
-    uint32_t next = HAL_GetTick() + half_ms;
+    sched_register_cli();
+    button_register_cli();
+    button_init();
 
-    for (;;) {
-        cli_poll();
+    modes_set_flash_hook(led_request_flashes);
+    modes_init();
 
-        /* Signed difference so the comparison survives the 32-bit tick wrap. */
-        if ((int32_t)(HAL_GetTick() - next) >= 0) {
-            HAL_GPIO_TogglePin(LD2_PORT, LD2_PIN);
-            next += half_ms;   /* advance the schedule, never drifts */
-        }
-    }
+    /* The debounce needs a deterministic 1 ms sample, so it rides the tick
+     * rather than the dispatch loop. Everything else is a task. */
+    sched_set_tick_isr(button_sample_isr);
+
+    (void)sched_add("cli",  LUMEN_CLI_TASK_MS,  cli_task);
+    (void)sched_add("btn",  LUMEN_BTN_TASK_MS,  btn_task);
+    (void)sched_add("led",  LUMEN_LED_TASK_MS,  led_task);
+    (void)sched_add("mode", LUMEN_MODE_TASK_MS, modes_tick);
+
+    vcp_printf(ANSI_ACCENT "[mode %u] %s" ANSI_RESET "\r\n",
+               (unsigned)modes_current(), modes_name(modes_current()));
+    led_request_flashes((uint8_t)(modes_current() + 1U));
+    cli_reprompt();
+
+    sched_run();
 }

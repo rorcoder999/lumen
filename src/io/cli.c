@@ -256,10 +256,33 @@ static char     s_line[LUMEN_CLI_LINE_MAX];
 static uint16_t s_len;
 static bool     s_last_was_cr;
 static bool     s_overflow;
+static bool     s_executing;   /* inside a command handler right now */
 
 static void prompt(void)
 {
     vcp_puts(LUMEN_CLI_PROMPT);
+}
+
+void cli_reprompt(void)
+{
+    prompt();
+    if (s_len != 0U) {
+        (void)vcp_write_all(s_line, s_len);
+    }
+}
+
+void cli_notify_begin(void)
+{
+    if (!s_executing) {
+        vcp_puts(CRLF);
+    }
+}
+
+void cli_notify_end(void)
+{
+    if (!s_executing) {
+        cli_reprompt();
+    }
 }
 
 static int tokenize(char *line, char **argv, int max_args)
@@ -313,13 +336,21 @@ static void handle_char(uint8_t c)
         vcp_puts(CRLF);
         s_line[s_len] = '\0';
 
-        if (s_overflow) {
-            vcp_puts("line too long" CRLF);
-        } else if (s_len != 0U) {
-            execute(s_line);
-        }
+        /* Retire the input line *before* running the handler: tokenize() writes
+         * NULs into s_line, so any reprompt during execution must not try to
+         * redraw it. */
+        const bool     overflowed = s_overflow;
+        const uint16_t len        = s_len;
         s_len      = 0U;
         s_overflow = false;
+
+        if (overflowed) {
+            vcp_puts("line too long" CRLF);
+        } else if (len != 0U) {
+            s_executing = true;
+            execute(s_line);
+            s_executing = false;
+        }
         prompt();
         return;
     }
@@ -378,5 +409,6 @@ void cli_init(void)
                ci->lse_ready ? "ok" : "ABSENT",
                tokens);
     vcp_puts("type 'help'" CRLF);
-    prompt();
+    /* No prompt here — main.c finishes registering modules first, then calls
+     * cli_reprompt() so the prompt is the last thing on screen. */
 }

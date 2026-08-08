@@ -73,4 +73,35 @@
 #define LUMEN_FLOOD_DEFAULT_LINES    200U
 #define LUMEN_FLOOD_MAX_LINES        5000U
 
+/* ===== Scheduler (Phase 3) ============================================== */
+
+#define LUMEN_TICK_HZ                1000U   /* SysTick; 1 ms is assumed widely */
+#define LUMEN_SCHED_MAX_TASKS        12U
+
+/* Task periods. The CLI is polled fastest so typing feels immediate; nothing
+ * here is latency-critical enough to belong in an ISR. */
+#define LUMEN_CLI_TASK_MS            2U
+#define LUMEN_BTN_TASK_MS            5U
+#define LUMEN_LED_TASK_MS            10U
+#define LUMEN_MODE_TASK_MS           10U
+
+/* ===== Button B1 / PC13 (Phase 3) ======================================= */
+
+/* B1 is active LOW with a weak onboard RC filter; the pin still needs a
+ * software debounce because the RC is nowhere near 20 ms. */
+#define LUMEN_BTN_DEBOUNCE_MS        20U
+#define LUMEN_BTN_LONG_MS            800U   /* hold this long -> BTN_LONG */
+#define LUMEN_BTN_DOUBLE_GAP_MS      300U   /* second press within -> DOUBLE */
+#define LUMEN_BTN_EVENT_QUEUE        8U     /* power of two */
+
+/* ===== LD2 indicator (Phase 3) ========================================== */
+
+/* Mode-change count-out: n+1 flashes, then the clock-status heartbeat resumes. */
+#define LUMEN_LED_FLASH_ON_MS        80U
+#define LUMEN_LED_FLASH_OFF_MS       120U
+
+/* ===== Modes (Phase 3) ================================================== */
+
+#define LUMEN_MODE_COUNT             10U    /* slots 0..9 per PLAN.md */
+
 #endif /* LUMEN_CONFIG_H */
