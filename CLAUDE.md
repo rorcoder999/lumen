@@ -149,3 +149,81 @@ reporting the stack high-water mark — the ceiling is 96 KB, not 128 KB.
   ≈ 2.8 Mcycles ≈ 0.7 s per half-period → observed blink ≈ **0.7 Hz**
   (~1.4 s period). This is approximate on purpose; Phase 1 replaces it with an
   exact SysTick-derived 1 Hz at 80 MHz.
+
+---
+
+### Phase 1 — clock tree, verified on hardware over SWD
+
+**Result: full pass.** RAM 552 B, Flash 14524 B. Build clean.
+
+`PLAN.md` §0's LSE claim is **confirmed on this board**: `RCC_BDCR = 0x3`
+(LSEON|LSERDY), so **X3 32.768 kHz is fitted and starts at the default
+(lowest) LSEDRIVE**. No need to raise `__HAL_RCC_LSEDRIVE_CONFIG()` — and don't,
+because drive strength is Phase 9 current budget.
+
+Known-good register baseline at 80 MHz (compare against this whenever a later
+phase makes the clock tree suspect, especially Phase 9 wake paths):
+
+| Register | Value | Decode |
+|---|---|---|
+| `SystemCoreClock` | `0x04C4B400` | **80 000 000** — the Phase 1 gate |
+| `RCC_CR` | `0x0300006F` | MSION/MSIRDY, **MSIPLLEN=1**, MSIRGSEL=1, MSIRANGE=6 (4 MHz), PLLON/PLLRDY |
+| `RCC_CFGR` | `0x4100000F` | SW=3, **SWS=3 (PLL actually driving SYSCLK)**, HPRE/PPRE1/PPRE2 = ÷1, MCOSEL=SYSCLK, MCOPRE=÷16 |
+| `RCC_PLLCFGR` | `0x01002801` | PLLSRC=MSI, M=1, N=40, R=2, PLLREN=1 |
+| `RCC_BDCR` | `0x00000003` | LSEON, LSERDY |
+| `FLASH_ACR` | `0x00000704` | LATENCY=4, PRFTEN, ICEN, DCEN |
+
+Independent timing check (does not trust any register decode): `uwTick`
+advanced **5010 ms across ~5000 ms of host wall-clock** — 1:1, so SysTick really
+is 1 ms at 80 MHz. A PLL that failed to engage would show a ~20× error here.
+
+**`MSIPLLEN=1` means SYSCLK is LSE-accurate (~20 ppm), not MSI-accurate (~1%).**
+Every baud rate and timebase from here on inherits that for free — no HSE
+needed. The hardware interlock is real: MSIPLLEN will not set unless LSE is
+already ready, which is why `clock_init()` starts LSE *before* the PLL switch.
+
+#### L4 has no separate "ART" bit
+`PLAN.md` §Phase 1 asks for "prefetch + ICACHE + DCACHE + ART". On STM32L4
+**ART *is* those three** — there is no fourth enable (that's F7's `ARTEN`).
+Also note `FLASH_ACR`'s reset value is `0x600`, i.e. **ICEN and DCEN are already
+on at reset**; only `PRFTEN` actually needed setting.
+
+#### Inspecting a running board over SWD (no UART required)
+This worked and is the tool of choice until Phase 2, and again whenever the VCP
+is untrustworthy (Phase 9 wake bugs):
+
+```bash
+openocd -s <pkg>/openocd/scripts -f interface/stlink.cfg -c "transport select swd" -f target/stm32l4x.cfg -f gate.tcl
+```
+
+Two hard-won details:
+- **`transport select hla_swd` fails** on this ST-LINK ("Debug adapter doesn't
+  support 'hla_swd'"). Use `transport select swd` (dapdirect). Omitting it works
+  but emits a DEPRECATED warning.
+- **`mdw` output never reaches a redirected log.** Use a `-f` script with
+  `read_memory` + `echo [format ...]` instead. A working `gate.tcl` pattern:
+  `set v [lindex [read_memory $addr 32 1] 0]`.
+- Halt/read/`resume` is safe here; SWD clock settles at 480 kHz (500 kHz is
+  not matchable and openocd says so — harmless).
+- ST-LINK firmware on this board: **V2J48M35**.
+
+#### Free data point for Phase 5
+ST-LINK reports **target voltage 3.26 V**. That is consistent with the Phase 5
+gate expecting VDDA in 3250–3350 mV, and is an independent cross-check when the
+factory-cal maths is being debugged.
+
+#### Phase 1 additions to platformio.ini
+Added `-Isrc` so modules can include as `"core/clock.h"`.
+`_Static_assert` compiles, so the toolchain is in a **C11** dialect (gnu11) —
+compile-time PLL range checks in `clock.c` are legal.
+
+#### Debt deliberately carried, do not forget
+- `main.c` still configures **PA5 directly**. That is legal only while exactly
+  one claimant exists. **Phase 4 must move it into `src/viz/pa5.c`** when
+  TIM2_CH1/DAC1_OUT2 arrive, per the hard rule above.
+- `SysTick_Handler()` lives in `main.c` and only calls `HAL_IncTick()`.
+  **Phase 3 moves tick ownership into `core/sched.c`.** Note it must exist
+  *before* `clock_init()` runs: the HAL's 5 s LSE wait spins on `HAL_GetTick()`,
+  so without this handler the board hangs in clock init instead of failing.
+- The blink loop polls `HAL_GetTick()` in `main()`. Not a `HAL_Delay()` (so the
+  hard rule holds), but Phase 3 replaces it with a scheduler task.
