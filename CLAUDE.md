@@ -227,3 +227,85 @@ compile-time PLL range checks in `clock.c` are legal.
   so without this handler the board hangs in clock init instead of failing.
 - The blink loop polls `HAL_GetTick()` in `main()`. Not a `HAL_Delay()` (so the
   hard rule holds), but Phase 3 replaces it with a scheduler task.
+
+---
+
+### Phase 2 — VCP + CLI, gate passed
+
+**Result: pass.** RAM 5252 B, Flash 23444 B. Build clean.
+Gate: 200/200 flood lines intact, and a 10× stress run of **2000 lines /
+154 KB with `dropped=0 errors=0`**. Sustained ~11.5 KB/s once the host-side
+quiet-timeout is subtracted — i.e. the link is saturated at 115200 8N1.
+
+#### The bug this phase actually taught (do not reintroduce)
+First implementation **failed its own gate**: 198/200 lines, `dropped=132`.
+Cause was not the ring logic but **DMA chunk size**. `tx_start_locked()` handed
+the DMA the whole contiguous run, which with a full ring and `tail == 0` is 4095
+bytes. **The ring tail only advances when a transfer completes**, so a producer
+waiting on a full ring is blocked for the entire in-flight transfer — 4095 bytes
+at 115200 8N1 is **356 ms**, overrunning `vcp_write_all()`'s 200 ms no-progress
+timeout, which then discarded good bytes mid-line.
+
+Fix: `LUMEN_VCP_TX_CHUNK_MAX = 256`, bounding the stall to ~22 ms. There is now a
+`_Static_assert` in `vcp.c` that fails the build if the chunk time ever exceeds
+half the write timeout, so changing the baud or the cap cannot silently
+reintroduce this. **The general lesson for Phase 7/10: with a linear DMA
+draining a ring, chunk size is a latency bound on the producer, not just a
+throughput knob.**
+
+Ring high-water sitting at `4095/4096` is **normal and not a warning** — the
+producer always outruns a 115200 line. What matters is `dropped == 0`.
+
+#### Verified peripheral mapping
+- **USART2_TX = DMA1 Channel 7, request 2** (`DMA1_CSELR` field `C7S`, pos 24).
+  Confirmed working. DMA1 Channel 6 / request 2 is USART2_RX if ever needed.
+- RX is per-byte `RXNEIE`; **ORE must be cleared explicitly via `ICR`** or RXNE
+  never fires again. Handled in `USART2_IRQHandler`.
+- IRQ priorities: USART2 = 5, DMA1_Ch7 = 6, both below SysTick (0).
+- The HAL is used only for GPIO + `HAL_UART_Init()` (to get BRR from PCLK1); the
+  HAL UART *API* is never used, so there is no HAL state machine in the path.
+  Baud stays correct even if `clock_init()` fails, because the HAL derives the
+  divisor from the actual PCLK1 — the terminal survives to diagnose the failure.
+
+#### Automated hardware testing from the host — use this in later phases
+Driving the CLI from PowerShell beats eyeballing `pio device monitor`, and it is
+how the Phase 2 gate was actually proven. Working harnesses are kept at
+`scratchpad/clitest.ps1` and `scratchpad/stress.ps1`. Essentials:
+
+- `New-Object System.IO.Ports.SerialPort 'COM12',115200,'None',8,'One'`
+- **Set `$p.ReadBufferSize = 1048576` *before* `Open()`** — it cannot be changed
+  afterwards, and the 4 KB default can lose bytes on a long flood, which
+  produces a fake device-side failure.
+- Read with a *quiet-timeout* loop (drain while `BytesToRead > 0`, stop after N
+  ms of silence). Remember that quiet period is included in any elapsed-time
+  measurement.
+- **`pio device monitor` must not be running** — it holds the port exclusively.
+- Send commands with a bare `\r`; the CLI swallows a following `\n`.
+
+#### Reset-cause behaviour observed on this board
+- Flashing via openocd leaves **`PIN`** (it asserts NRST). Not `BOR`, because the
+  board never lost power.
+- `NVIC_SystemReset()` reports **`SW PIN`** — both, because on STM32 an internal
+  reset source also drives the NRST pin low. Expected, not a decode bug.
+- `RCC_CSR` low bits read `0x600` — that is **`MSISRANGE` (range 6 = 4 MHz)**,
+  not reset flags. Only bits 23–31 are causes.
+- L4 has **no `PORRSTF`**; a true power-on reset shows up as `BOR`.
+
+#### Not a bug: truncated boot banner
+If the terminal attaches *after* boot, the banner appears cut mid-word
+("`sysclk 80000000 H`"). That is the ST-LINK VCP's buffer being overwritten
+before the host attached. Captured with the port already open (via the `reset`
+command) the banner is complete. **Don't chase this.**
+
+#### This board's identity
+`uid` = `203339583942500500400032`
+(w2=`20333958` w1=`39425005` w0=`00400032`). Handy if a second Nucleo ever
+appears on the bench.
+
+#### Debt carried into Phase 3
+- `cli_poll()` is called directly from the `main()` loop; Phase 3 makes it a
+  scheduler task.
+- Commands are registered via `cli_register()`, so later modules add their own
+  tables instead of editing `cli.c`. `LUMEN_CLI_MAX_CMD_GROUPS` is 8 — raise it
+  when the mode modules start registering.
+- `ver` has no git hash yet; Phase 11 injects it as a build flag.

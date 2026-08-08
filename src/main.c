@@ -1,19 +1,23 @@
 /**
- * LUMEN — Phase 1: clock tree at 80 MHz, proven on a pin and in the blink rate.
+ * LUMEN — Phase 2: VCP + CLI shell on top of the Phase 1 clock tree.
  *
- * There is still no VCP (Phase 2), so LD2's *rate* carries the status:
+ * LD2 keeps reporting the clock tree by its rate, because it costs nothing and
+ * stays true even if the terminal is not attached:
  *
  *    1 Hz  — 80 MHz off MSI+PLL, LSE running, MSI PLL-mode engaged. All good.
- *    2 Hz  — 80 MHz is up but LSE never started, so no MSI autotrim. The core
- *            is fine; the RTC in Phase 9 would have to fall back to LSI.
- *   10 Hz  — clock configuration failed outright. Still on MSI; do not trust
- *            anything timing-related.
+ *    2 Hz  — 80 MHz is up but LSE never started, so no MSI autotrim.
+ *   10 Hz  — clock configuration failed outright. The VCP still works: the HAL
+ *            derives the baud divisor from the *actual* PCLK1, so the terminal
+ *            can be used to diagnose the failure.
  *
- * A ~0.7 Hz lopsided blink means this build did not take and Phase 0 is still
- * in flash.
+ * Everything in the main loop is main context. The only ISRs are SysTick, the
+ * USART2 RX byte grab, and the DMA TX chaining — none of them format or print.
  */
 
 #include "core/clock.h"
+#include "core/faults.h"
+#include "io/cli.h"
+#include "io/vcp.h"
 #include "lumen_config.h"
 #include "stm32l4xx_hal.h"
 
@@ -76,14 +80,22 @@ int main(void)
 {
     HAL_Init();
 
-    /* Before clock_init(), so a failure still has a way to speak. */
+    /* First, before anything can clear the sticky reset flags. */
+    faults_init();
+
+    /* Before clock_init(), so a clock failure still has a way to speak. */
     ld2_init();
 
     const uint32_t half_ms = blink_half_period_ms();
 
+    vcp_init();     /* needs the final PCLK1 for the baud divisor */
+    cli_init();
+
     uint32_t next = HAL_GetTick() + half_ms;
 
     for (;;) {
+        cli_poll();
+
         /* Signed difference so the comparison survives the 32-bit tick wrap. */
         if ((int32_t)(HAL_GetTick() - next) >= 0) {
             HAL_GPIO_TogglePin(LD2_PORT, LD2_PIN);

@@ -34,4 +34,43 @@
 #define LUMEN_BLINK_NO_LSE_HALF_MS   250U   /*  2 Hz — 80 MHz up, LSE absent  */
 #define LUMEN_BLINK_PANIC_HALF_MS     50U   /* 10 Hz — clock config failed    */
 
+/* ===== VCP / CLI (Phase 2) ============================================== */
+
+#define LUMEN_VERSION                "0.2.0"   /* Phase 11 adds the git hash */
+
+#define LUMEN_VCP_BAUD               115200UL
+
+/* Ring sizes must be powers of two — the indices wrap by masking.
+ * TX is sized to swallow a whole burst of dashboard/flood output without the
+ * producer having to stall; RX only ever holds a typed line. */
+#define LUMEN_VCP_TX_RING_BYTES      4096U
+#define LUMEN_VCP_RX_RING_BYTES      256U
+
+/* vcp_printf() formats into this on the caller's stack before queueing. */
+#define LUMEN_VCP_PRINTF_BUF         192U
+
+/* Largest run handed to the DMA in one go.
+ *
+ * This is not an efficiency knob, it is a latency bound. The ring tail only
+ * advances when a transfer *completes*, so a producer waiting on a full ring is
+ * blocked for the whole duration of the transfer in flight. An uncapped run can
+ * be the entire ring: 4095 bytes at 115200 8N1 is 356 ms, which overruns
+ * LUMEN_VCP_WRITE_TIMEOUT_MS and makes vcp_write_all() drop perfectly good
+ * bytes. Capping at 256 bounds that stall to ~22 ms at the cost of one extra
+ * interrupt per 256 bytes (~45/s at this baud). */
+#define LUMEN_VCP_TX_CHUNK_MAX       256U
+
+/* How long vcp_write_all() will retry a full ring before giving up and
+ * counting the remainder as dropped. Guards against a wedged UART. */
+#define LUMEN_VCP_WRITE_TIMEOUT_MS   200U
+
+#define LUMEN_CLI_LINE_MAX           96U
+#define LUMEN_CLI_MAX_ARGS           8U
+#define LUMEN_CLI_MAX_CMD_GROUPS     8U    /* modules that register commands */
+#define LUMEN_CLI_PROMPT             "lumen> "
+
+/* `flood` gate: default line count, per PLAN.md Phase 2. */
+#define LUMEN_FLOOD_DEFAULT_LINES    200U
+#define LUMEN_FLOOD_MAX_LINES        5000U
+
 #endif /* LUMEN_CONFIG_H */
