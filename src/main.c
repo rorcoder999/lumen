@@ -1,13 +1,16 @@
 /**
- * LUMEN — Phase 3: scheduler, button gestures, mode registry.
+ * LUMEN — Phase 4: PWM breathe on a DMA-fed gamma LUT.
  *
- * main.c is now only wiring: bring up the hardware, register tasks, hand the
- * core to sched_run(). Every behaviour lives in its own module.
+ * main.c is wiring only. Note what is *no longer* here: PA5. From this phase on,
+ * src/viz/pa5.c is the sole configurer of that pin, because it is now genuinely
+ * contested (LD2 / TIM2_CH1 / DAC1_OUT2).
  *
- * LD2 carries two jobs until Phase 4 introduces the PA5 arbiter:
- *   - a heartbeat whose *rate* reports the clock tree (1 Hz good / 2 Hz no LSE
- *     / 10 Hz clock failure), and
- *   - a mode-change count-out of n+1 flashes.
+ * LD2 behaviour by mode:
+ *   modes 0,1  PWM owns the pin and fades it from a hardware table.
+ *   modes 2-9  still stubs, so the pin is a plain GPIO and the clock-status
+ *              heartbeat runs (1 Hz good / 2 Hz no LSE / 10 Hz clock failure).
+ * The mode-change count-out works in either case: the arbiter lends the pin to
+ * the indicator and then hands it back.
  */
 
 #include "core/button.h"
@@ -20,73 +23,8 @@
 #include "lumen_config.h"
 #include "modes/mode.h"
 #include "stm32l4xx_hal.h"
-
-/* LD2 = PA5, active high. Phase 4 introduces src/viz/pa5.c as the sole owner of
- * this pin (it is also TIM2_CH1 and DAC1_OUT2); everything in this file that
- * touches PA5 must move there at that point. */
-#define LD2_PORT GPIOA
-#define LD2_PIN  GPIO_PIN_5
-
-static void ld2_init(void)
-{
-    __HAL_RCC_GPIOA_CLK_ENABLE();
-
-    GPIO_InitTypeDef gpio = {
-        .Pin   = LD2_PIN,
-        .Mode  = GPIO_MODE_OUTPUT_PP,
-        .Pull  = GPIO_NOPULL,
-        .Speed = GPIO_SPEED_FREQ_LOW,
-    };
-    HAL_GPIO_Init(LD2_PORT, &gpio);
-}
-
-static void ld2_set(bool on)
-{
-    HAL_GPIO_WritePin(LD2_PORT, LD2_PIN, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
-}
-
-/* ---- LD2 indicator task ------------------------------------------------- */
-
-static uint32_t s_hb_half_ms;    /* heartbeat half-period; set once at boot */
-static uint32_t s_phase_ms;
-static uint8_t  s_flash_left;
-static bool     s_flash_on;
-
-/** Mode-change hook: count out `flashes` blinks, then resume the heartbeat. */
-static void led_request_flashes(uint8_t flashes)
-{
-    s_flash_left = flashes;
-    s_flash_on   = false;
-    s_phase_ms   = 0U;
-    ld2_set(false);
-}
-
-static void led_task(uint32_t dt_ms)
-{
-    s_phase_ms += dt_ms;
-
-    if (s_flash_left != 0U) {
-        const uint32_t dur = s_flash_on ? LUMEN_LED_FLASH_ON_MS
-                                        : LUMEN_LED_FLASH_OFF_MS;
-        if (s_phase_ms >= dur) {
-            s_phase_ms = 0U;
-            if (s_flash_on) {
-                s_flash_on = false;
-                ld2_set(false);
-                s_flash_left--;      /* one full on/off pair = one flash */
-            } else {
-                s_flash_on = true;
-                ld2_set(true);
-            }
-        }
-        return;
-    }
-
-    if (s_phase_ms >= s_hb_half_ms) {
-        s_phase_ms = 0U;
-        HAL_GPIO_TogglePin(LD2_PORT, LD2_PIN);
-    }
-}
+#include "viz/pa5.h"
+#include "viz/pwm.h"
 
 /* ---- button policy ----------------------------------------------------- */
 
@@ -115,8 +53,6 @@ static void btn_task(uint32_t dt_ms)
         }
     }
 }
-
-/* ---- CLI polling task -------------------------------------------------- */
 
 static void cli_task(uint32_t dt_ms)
 {
@@ -158,18 +94,22 @@ int main(void)
     faults_init();
 
     /* Before clock_init(), so a clock failure still has a way to speak. */
-    ld2_init();
+    pa5_init();
 
-    s_hb_half_ms = blink_half_period_ms();
+    pa5_set_heartbeat(blink_half_period_ms());
 
     vcp_init();     /* needs the final PCLK1 for the baud divisor */
     cli_init();     /* banner only; the prompt comes last */
 
+    pwm_init();     /* registers the PWM claimant; starts nothing yet */
+
     sched_register_cli();
     button_register_cli();
+    pa5_register_cli();
+    pwm_register_cli();
     button_init();
 
-    modes_set_flash_hook(led_request_flashes);
+    modes_set_flash_hook(pa5_flash);
     modes_init();
 
     /* The debounce needs a deterministic 1 ms sample, so it rides the tick
@@ -178,12 +118,12 @@ int main(void)
 
     (void)sched_add("cli",  LUMEN_CLI_TASK_MS,  cli_task);
     (void)sched_add("btn",  LUMEN_BTN_TASK_MS,  btn_task);
-    (void)sched_add("led",  LUMEN_LED_TASK_MS,  led_task);
+    (void)sched_add("pa5",  LUMEN_LED_TASK_MS,  pa5_tick);
     (void)sched_add("mode", LUMEN_MODE_TASK_MS, modes_tick);
 
     vcp_printf(ANSI_ACCENT "[mode %u] %s" ANSI_RESET "\r\n",
                (unsigned)modes_current(), modes_name(modes_current()));
-    led_request_flashes((uint8_t)(modes_current() + 1U));
+    pa5_flash((uint8_t)(modes_current() + 1U));
     cli_reprompt();
 
     sched_run();

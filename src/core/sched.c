@@ -156,8 +156,51 @@ static int cmd_tasks(int argc, char **argv)
     return 0;
 }
 
+/**
+ * Deliberately hog the dispatch loop. This is the Phase 4 gate instrument: run
+ * `busy 3000` and the CLI freezes for three seconds while a DMA-fed PWM fade
+ * carries on without a flicker, because no software is involved in it.
+ */
+static int cmd_busy(int argc, char **argv)
+{
+    uint32_t ms = 1000U;
+
+    if (argc >= 2) {
+        uint32_t v = 0U;
+        for (const char *p = argv[1]; *p != '\0'; p++) {
+            if (*p < '0' || *p > '9') {
+                vcp_puts("usage: busy [ms]\r\n");
+                return -1;
+            }
+            v = (v * 10U) + (uint32_t)(*p - '0');
+        }
+        ms = v;
+    }
+    if (ms > 10000U) {
+        ms = 10000U;
+    }
+
+    vcp_printf("blocking the scheduler for %lu ms - watch LD2\r\n",
+               (unsigned long)ms);
+
+    /* Let that line reach the wire before we stop servicing anything. */
+    const uint32_t flush = HAL_GetTick();
+    while ((HAL_GetTick() - flush) < 20U) {
+    }
+
+    const uint32_t t0 = HAL_GetTick();
+    while ((HAL_GetTick() - t0) < ms) {
+        /* burn it */
+    }
+
+    vcp_printf("blocked %lu ms; check 'tasks' for the jitter it caused\r\n",
+               (unsigned long)(HAL_GetTick() - t0));
+    return 0;
+}
+
 static const cli_cmd_t s_cmds[] = {
-    { "tasks", "scheduler task table and jitter", cmd_tasks },
+    { "tasks", "scheduler task table and jitter",        cmd_tasks },
+    { "busy",  "busy [ms] - stall the loop on purpose",  cmd_busy  },
 };
 
 void sched_register_cli(void)

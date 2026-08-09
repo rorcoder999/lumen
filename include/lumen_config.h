@@ -104,4 +104,18 @@
 
 #define LUMEN_MODE_COUNT             10U    /* slots 0..9 per PLAN.md */
 
+/* ===== PWM / gamma LUT (Phase 4) ======================================== */
+
+/* TIM2_CH1 on PA5. PSC=0, ARR=TOP gives true 12-bit resolution and a carrier
+ * of 80 MHz / 4096 = 19.53 kHz — above flicker fusion and above audible. */
+#define LUMEN_PWM_TOP                4095U
+
+/* LUT geometry. tools/gen_gamma_lut.py *parses these three values out of this
+ * file*, so this stays the single source of truth. Change them here only. */
+#define LUMEN_LUT_N                  256U
+#define LUMEN_GAMMA_X100             220U   /* gamma 2.20, as an integer */
+
+/* One full breathe cycle (dark -> bright -> dark) across all LUT entries. */
+#define LUMEN_BREATHE_MS             4000U
+
 #endif /* LUMEN_CONFIG_H */
